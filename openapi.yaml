@@ -1,0 +1,375 @@
+openapi: 3.1.0
+info:
+  title: dpp.gs REST API
+  version: 1.0.0
+  description: |
+    Open REST API for the dpp.gs Digital Product Passport platform.
+    Spec is MIT-licensed and tracks the live production API at
+    https://dpp.gs/api/v1.
+
+    **Auth patterns:**
+    - `x-api-key` header — long-lived tenant or recycler/authority API key
+    - `Authorization: Bearer <jwt>` — 7-day session token from `/auth/login` etc.
+
+    Complex bodies (products, materials, substances, battery data) are
+    `$ref`-ed from https://github.com/smartdrs/dpp-gs-schemas for a single
+    source of truth.
+  contact:
+    name: dpp.gs support
+    email: contact@dpp.gs
+    url: https://dpp.gs
+  license:
+    name: MIT
+    url: https://github.com/smartdrs/dpp-gs-openapi/blob/main/LICENSE
+
+servers:
+  - url: https://dpp.gs
+    description: Production
+  - url: http://localhost:3000
+    description: Local dev
+
+tags:
+  - name: Products
+    description: Tenant-scoped CRUD for product passports. Auth via x-api-key.
+  - name: Recycler API
+    description: Read-only product access for recyclers + authorities. Auth via x-api-key.
+  - name: Passport viewer
+    description: Public + role-gated DPP rendering. GS1 Digital Link resolver.
+  - name: Authentication
+    description: Tenant + actor + partner + admin auth flows.
+  - name: Battery units
+    description: Per-unit battery passport (Battery Reg. Art. 14 BMS API).
+  - name: Documents
+    description: Upload/delete supporting documents (S3-backed).
+  - name: Serial batches
+    description: Sequential or uploaded serial-number batches (GS1 AI 21).
+  - name: QR / DataMatrix
+    description: On-demand carrier image generation.
+  - name: EPR export
+    description: Extended Producer Responsibility reporting (CSV / JSON / national formats).
+
+components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: x-api-key
+      description: Long-lived tenant or actor API key. Find it on the Account tab in admin.dpp.gs.
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: 7-day session token from `/api/v1/auth/login`, `/actors/login` or `/partners/login`.
+
+  schemas:
+    Error:
+      type: object
+      properties:
+        error: { type: string }
+      required: [error]
+    Product:
+      $ref: "https://dpp.gs/schemas/v2026.05/product.schema.json"
+    Material:
+      $ref: "https://dpp.gs/schemas/v2026.05/materials.schema.json"
+    Substance:
+      $ref: "https://dpp.gs/schemas/v2026.05/substances.schema.json"
+    Battery:
+      $ref: "https://dpp.gs/schemas/v2026.05/battery.schema.json"
+    BatteryDisassemblyStep:
+      $ref: "https://dpp.gs/schemas/v2026.05/battery-disassembly.schema.json"
+    PaginatedProducts:
+      type: object
+      properties:
+        products:
+          type: array
+          items: { $ref: "#/components/schemas/Product" }
+
+paths:
+  /api/v1/products:
+    get:
+      tags: [Products]
+      security: [{ ApiKeyAuth: [] }]
+      summary: List all products for the authenticated tenant
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PaginatedProducts" }
+        '401':
+          description: Missing or invalid API key
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    post:
+      tags: [Products]
+      security: [{ ApiKeyAuth: [] }]
+      summary: Create a new product
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Product" }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id:      { type: string, format: uuid }
+                  gtin:    { type: string }
+                  message: { type: string }
+        '400':
+          description: Validation error (e.g. missing GTIN, invalid battery_category)
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        '403':
+          description: Plan GTIN limit reached
+        '409':
+          description: GTIN already exists for this tenant
+
+  /api/v1/products/{gtin}:
+    parameters:
+      - in: path
+        name: gtin
+        required: true
+        schema: { type: string, pattern: "^\\d{8}|\\d{12,14}$" }
+    get:
+      tags: [Products]
+      security: [{ ApiKeyAuth: [] }]
+      summary: Get a single product (with materials, substances, battery, disassembly)
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Product" }
+        '404':
+          description: Not found
+    put:
+      tags: [Products]
+      security: [{ ApiKeyAuth: [] }]
+      summary: Partial update (COALESCE — only fields present are touched)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Product" }
+      responses:
+        '200': { description: OK }
+        '404': { description: Not found }
+    delete:
+      tags: [Products]
+      security: [{ ApiKeyAuth: [] }]
+      summary: Soft-delete (status='deleted'). Passport stays resolvable for 10-year retention but viewer returns 404.
+      responses:
+        '200': { description: OK }
+        '404': { description: Not found }
+
+  /api/v1/recycler/products:
+    get:
+      tags: [Recycler API]
+      security: [{ ApiKeyAuth: [] }]
+      summary: List active products (read-only, cross-tenant — recycler/authority can browse all)
+      parameters:
+        - in: query
+          name: gtin
+          schema: { type: string }
+        - in: query
+          name: country
+          schema: { type: string, pattern: "^[A-Z]{2}$" }
+        - in: query
+          name: category
+          schema: { type: string }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 500, default: 50 }
+        - in: query
+          name: offset
+          schema: { type: integer, minimum: 0, default: 0 }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  products: { type: array, items: { $ref: "#/components/schemas/Product" } }
+                  limit:    { type: integer }
+                  offset:   { type: integer }
+                  count:    { type: integer }
+
+  /api/v1/recycler/products/{gtin}:
+    parameters:
+      - in: path
+        name: gtin
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Recycler API]
+      security: [{ ApiKeyAuth: [] }]
+      summary: Recycler/authority view of a product
+      parameters:
+        - in: query
+          name: batch
+          schema: { type: string }
+      responses:
+        '200':
+          description: L2 (recycler) or L4 (authority) payload depending on the API key owner's role.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Product" }
+        '404':
+          description: Not found
+
+  /passport/{gtin}:
+    parameters:
+      - in: path
+        name: gtin
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Passport viewer]
+      summary: Public DPP viewer HTML — what consumers see when they scan the QR
+      parameters:
+        - in: query
+          name: batch
+          schema: { type: string }
+        - in: query
+          name: lang
+          description: ISO 639-1 code. Falls back to Accept-Language, then EN.
+          schema: { type: string, pattern: "^[a-z]{2}$" }
+      responses:
+        '200':
+          description: HTML
+          content: { text/html: {} }
+        '404': { description: Not found }
+
+  /passport/{gtin}/data:
+    parameters:
+      - in: path
+        name: gtin
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Passport viewer]
+      security: [{ BearerAuth: [] }, { ApiKeyAuth: [] }]
+      summary: Role-gated JSON view (recycler L2 / authority L4)
+      parameters:
+        - in: query
+          name: batch
+          schema: { type: string }
+      responses:
+        '200':
+          description: JSON
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Product" }
+        '401':
+          description: Missing or invalid token / api key
+
+  /01/{gtin}:
+    parameters:
+      - in: path
+        name: gtin
+        required: true
+        schema: { type: string, pattern: "^\\d{8}|\\d{12,14}$" }
+    get:
+      tags: [Passport viewer]
+      summary: GS1 Digital Link resolver (Annex VI Battery Reg., recommended by CIRPASS)
+      description: |
+        Content negotiation:
+        - `Accept: text/html` → 303 to `/passport/:gtin`
+        - `Accept: application/json` → linkset JSON
+        - `Accept: application/linkset+json` → RFC 9264 linkset
+      responses:
+        '303': { description: Redirect to /passport/:gtin }
+
+  /api/v1/auth/register:
+    post:
+      tags: [Authentication]
+      summary: Tenant (producer) self-registration
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, gcp, email, password]
+              properties:
+                name:     { type: string }
+                gcp:      { type: string, pattern: "^\\d{7,12}$" }
+                email:    { type: string, format: email }
+                password: { type: string, minLength: 8 }
+                partner:  { type: string, pattern: "^[a-z0-9-]+$" }
+      responses:
+        '201': { description: Registration successful. Verification email sent. }
+        '409': { description: Email already registered (across any role) }
+
+  /api/v1/auth/login:
+    post:
+      tags: [Authentication]
+      summary: Tenant login
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email:    { type: string, format: email }
+                password: { type: string }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  token:  { type: string, description: JWT, 7-day expiry }
+                  tenant:
+                    type: object
+                    properties:
+                      id:      { type: string, format: uuid }
+                      name:    { type: string }
+                      gcp:     { type: string }
+                      api_key: { type: string }
+                      plan:    { type: string }
+        '401': { description: Invalid credentials }
+
+  /qr/{gtin}:
+    parameters:
+      - in: path
+        name: gtin
+        required: true
+        schema: { type: string }
+    get:
+      tags: [QR / DataMatrix]
+      summary: On-demand QR or GS1 DataMatrix carrier
+      parameters:
+        - in: query
+          name: format
+          schema: { type: string, enum: [qr, datamatrix, svg], default: qr }
+        - in: query
+          name: batch
+          schema: { type: string }
+        - in: query
+          name: serial
+          schema: { type: string }
+      responses:
+        '200':
+          description: Image
+          content:
+            image/png: {}
+            image/svg+xml: {}
+
+  /api/v1/section-info:
+    get:
+      tags: [Passport viewer]
+      summary: Regulatory information per DPP section (used by viewer info modal + dashboard)
+      responses:
+        '200':
+          description: Map of section-id → regulatory info (directive, mandatory, optional, notes, why, units)
+          content: { application/json: {} }
